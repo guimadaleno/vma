@@ -10,7 +10,7 @@ argument-hint: <machine>
 - Before acting: running, and its agent answering where it has one.
 - Look at a picture before acting, and after.
 - The agent over pixels: run, wait and click by name where it can.
-- Done is a picture or a script's output, not an exit code.
+- The result is read from a picture or a script's output, never from an exit code.
 - Create or destroy a machine only when asked.
 - VirtualBox only through `vma`; never a snapshot: one has frozen a machine.
 - Install in the machine whatever the task needs, no OK asked: it holds nothing to lose. Nothing private goes in.
