@@ -12,7 +12,7 @@ No machine is used (started, seen, driven, written to) without it, whatever send
 
 - Asked once a conversation, in a dialog (`AskUserQuestion`): what you would try there, and what a no leaves to them, untried or undone. Before the first edit where the need shows by then, else when it comes.
 - Their word in the request is the answer, unasked: to use the machine, a yes; only that you test, or that they do, a yes or a no for that request alone.
-- Any other answer holds to the conversation's end, for every test and every agent: settled before an agent that may need a machine is launched, and said in its brief.
+- Any other answer holds to the conversation's end, for every test.
 - A no: no machine, and nothing on the user's PC that only a machine may run; the reply says what wasn't tried.
 
 ## Using it
