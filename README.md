@@ -56,7 +56,7 @@ vma start [--headless] [--timeout S]
 vma stop [--force]
 vma insert FILE | eject       an ISO in its optical drive, or out
 vma disk GB                   a new disk
-vma take NAME [--for WHAT] [--minutes N] [--wait] [--force]
+vma take NAME [--for WHAT] [--minutes N] [--wait [--timeout S]] [--force]
                               the machine's turn, for the session NAME names
 vma give                      the turn back, for the first in line
 vma shot [FILE]               a PNG of the screen; prints its path
@@ -103,8 +103,9 @@ holding it ends. `stop` and `destroy` are refused while someone waits in line.
 A session is the terminal or the agent vma runs under: every command an agent
 runs in the same terminal is its, whatever name it gives. vma keeps the turn
 in the machine's extra data in VirtualBox, where every vma on the host reads
-it. `take` and `give` say what the turn before left open, by the windows
-inside that opened during it, as vma's agent saw them open.
+it. `take` says what the turn before left open, and `give` what yours leaves
+open: the windows inside whose programs started during the turn, as vma's
+agent saw them.
 
 ## Inside
 

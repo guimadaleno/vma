@@ -118,9 +118,9 @@ pub struct Window {
     pub y: i64,
     pub width: i64,
     pub height: i64,
-    /// Seconds since it opened, as the agent saw it open, or since its
-    /// program started where it was open before the agent; `None` from an
-    /// agent that doesn't tell.
+    /// Milliseconds since it opened, as the agent inside dates it (from
+    /// its program's start, where the program started with it); `None`
+    /// from an agent that doesn't tell.
     pub age: Option<u64>,
 }
 

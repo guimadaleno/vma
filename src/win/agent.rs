@@ -72,11 +72,13 @@ const RESTART: Duration = Duration::from_millis(200);
 /// `MN_GETHMENU`: the menu a menu window shows.
 const MN_GETHMENU: u32 = 0x01E1;
 /// How often the person's agent looks for windows opened or closed.
-const WATCH: Duration = Duration::from_secs(1);
+const WATCH: Duration = Duration::from_millis(500);
 
-/// When each window the person sees opened, by its handle: as the agent saw
-/// it open, or, for one open before the agent, when its program started.
-/// Kept so the host can tell what a turn on the machine left open.
+/// When each window the person sees opened, by its handle: when its program
+/// started, where that was after the agent began to watch, or the window
+/// was open before; else when the agent saw it open. Kept so the host can
+/// tell which turn on the machine left a window open: a program started in
+/// a turn is that turn's, though its window shows a moment after.
 static OPENED: Mutex<Option<HashMap<isize, SystemTime>>> = Mutex::new(None);
 
 /// The folder in the person's own that holds vma inside.
@@ -592,26 +594,28 @@ fn clipboard(text: &str) -> Result<(), String> {
 /// Notes when each window the person sees opens, every `WATCH`, for as
 /// long as the agent runs.
 fn watch() {
+    let began = SystemTime::now();
+    let mut first = true;
     loop {
         let now = SystemTime::now();
         let seen = seen();
         {
             let mut opened = OPENED.lock().expect("windows opened");
-            let first = opened.is_none();
             let map = opened.get_or_insert_default();
             map.retain(|handle, _| seen.iter().any(|(w, _, _)| w.0 as isize == *handle));
             for (window, process, _) in &seen {
-                map.entry(window.0 as isize).or_insert_with(|| {
-                    if first {
-                        // Open before the agent: since its program started,
-                        // or long ago where that can't be read.
-                        started(*process).unwrap_or(SystemTime::UNIX_EPOCH)
-                    } else {
-                        now
-                    }
-                });
+                map.entry(window.0 as isize)
+                    .or_insert_with(|| match started(*process) {
+                        Some(at) if first || at >= began => at,
+                        // A program older than the watch opened it now.
+                        Some(_) => now,
+                        // Open before the agent, from no telling when.
+                        None if first => SystemTime::UNIX_EPOCH,
+                        None => now,
+                    });
             }
         }
+        first = false;
         sleep(WATCH);
     }
 }
@@ -691,7 +695,7 @@ fn windows() -> Vec<Window> {
         let age = opened.as_ref().map(|map| {
             map.get(&(window.0 as isize))
                 .and_then(|at| now.duration_since(*at).ok())
-                .map_or(0, |d| d.as_secs())
+                .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
         });
         unsafe {
             let mut r = RECT::default();

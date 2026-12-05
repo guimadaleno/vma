@@ -55,11 +55,11 @@ impl Me {
     }
 }
 
-/// The time, in seconds since 1970.
+/// The time, in milliseconds since 1970, as the book counts it.
 pub fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
 /// The processes running, each with its parent and its program.

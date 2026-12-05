@@ -516,6 +516,9 @@ impl Machine {
             vbox.delete_install_media(&self.object)?;
             let session = Object::create("VirtualBox.Session")?;
             let front = if headless { "headless" } else { "gui" };
+            // Another vma writing a turn holds the machine for a moment, so
+            // a start then would be refused: it waits for the turns' lock.
+            let turns = super::turn::Lock::take()?;
             let progress = self
                 .object
                 .call(
@@ -524,6 +527,7 @@ impl Machine {
                 )?
                 .object()?
                 .ok_or("VirtualBox gave no progress for the start")?;
+            drop(turns);
             let lock = Lock(session);
             wait(&progress)?;
             drop(lock);
@@ -736,23 +740,12 @@ impl Machine {
     }
 
     /// Sets its extra data, an empty value unsetting its key. VirtualBox
-    /// takes it only through a session's machine: under a shared lock,
-    /// which joins the session of a machine that runs and holds one that is
-    /// off for a moment. A lock refused, as while another takes one, is
-    /// tried again for a few seconds.
+    /// takes it only through a session's machine, its own docs aside
+    /// ("Cannot set extradata for an immutable machine"): under a shared
+    /// lock, which joins the session of a machine that runs and holds one
+    /// that is off for a moment.
     pub fn set_extra(&self, values: &[(&str, &str)]) -> Result<(), String> {
-        let until = Instant::now() + Duration::from_secs(5);
-        let lock = loop {
-            let session = Object::create("VirtualBox.Session")?;
-            match self.object.call(
-                "LockMachine",
-                &mut [Arg::Object(&session), Arg::U32(SHARED)],
-            ) {
-                Ok(_) => break Lock(session),
-                Err(why) if Instant::now() >= until => return Err(why),
-                Err(_) => sleep(Duration::from_millis(200)),
-            }
-        };
+        let lock = self.locked(SHARED)?;
         let m = lock
             .0
             .get("Machine")?
@@ -786,18 +779,30 @@ impl Machine {
     /// Runs `change` on the machine as a session holds it, under a shared
     /// lock while it runs and a write lock while it is off, and saves what
     /// it changed; a failure discards it.
+    /// A lock of `lock_type` on it, in a session of its own. One refused,
+    /// as while another vma writes a turn, is tried again for a few seconds.
+    fn locked(&self, lock_type: u32) -> Result<Lock, String> {
+        let until = Instant::now() + Duration::from_secs(5);
+        loop {
+            let session = Object::create("VirtualBox.Session")?;
+            match self.object.call(
+                "LockMachine",
+                &mut [Arg::Object(&session), Arg::U32(lock_type)],
+            ) {
+                Ok(_) => return Ok(Lock(session)),
+                Err(why) if Instant::now() >= until => return Err(why),
+                Err(_) => sleep(Duration::from_millis(200)),
+            }
+        }
+    }
+
     fn change<R>(&self, change: impl FnOnce(&Object) -> Result<R, String>) -> Result<R, String> {
         let lock_type = if machine::is_online(self.state()?) {
             SHARED
         } else {
             WRITE
         };
-        let session = Object::create("VirtualBox.Session")?;
-        self.object.call(
-            "LockMachine",
-            &mut [Arg::Object(&session), Arg::U32(lock_type)],
-        )?;
-        let lock = Lock(session);
+        let lock = self.locked(lock_type)?;
         let m = lock
             .0
             .get("Machine")?

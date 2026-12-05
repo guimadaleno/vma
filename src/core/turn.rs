@@ -27,12 +27,14 @@ pub const MINUTES: u32 = 10;
 pub const MOST_MINUTES: u32 = 24 * 60;
 /// How long `take --wait` waits, unless told otherwise, in seconds.
 pub const WAIT: u32 = 600;
-/// How long a holder acts before its turn is written again as used, in
-/// seconds: a write saves the machine's settings, so not each command.
-const RENEW: u64 = 60;
-/// How far a window's opening may stand outside a turn and still be its,
-/// in seconds: the agent sees a window open within a second.
-const SLACK: u64 = 2;
+/// A minute, as the book counts time: in milliseconds.
+const MINUTE: u64 = 60_000;
+/// How long a holder acts before its turn is written again as used: a
+/// write saves the machine's settings, so not each command.
+const RENEW: u64 = MINUTE;
+/// How late the agent inside may see a window open, in ms: it looks twice
+/// a second, where the window's program didn't start with it.
+const LATE: u64 = 500;
 
 /// Programs that only pass a command along, so never stand for a session:
 /// shells, and what runs a command for one. By file name, without `.exe`.
@@ -118,7 +120,8 @@ pub struct Turn {
     pub purpose: Option<String>,
     /// The key of the session holding it.
     pub caller: String,
-    /// When it began, and when its holder last acted, in seconds since 1970.
+    /// When it began, and when its holder last acted, in milliseconds since
+    /// 1970, as every time in the book.
     pub since: u64,
     pub used: u64,
     pub minutes: u32,
@@ -130,7 +133,7 @@ pub struct Turn {
 impl Turn {
     /// When it lapses, unused from now on.
     pub fn ends(&self) -> u64 {
-        (self.used + u64::from(self.minutes) * 60).max(self.busy)
+        (self.used + u64::from(self.minutes) * MINUTE).max(self.busy)
     }
 
     fn json(&self) -> Json {
@@ -378,8 +381,8 @@ impl Book {
     }
 
     /// Whether `caller` may act with no change to the book: its turn, used
-    /// a moment ago, lasting past a command that may take `busy` seconds,
-    /// and no stop or destroy (`ending`) while others wait.
+    /// a moment ago, lasting past a command that may take `busy` ms, and no
+    /// stop or destroy (`ending`) while others wait.
     pub fn quick(&self, caller: &str, now: u64, busy: u64, ending: bool) -> bool {
         self.turn.as_ref().is_some_and(|t| {
             t.caller == caller
@@ -390,7 +393,7 @@ impl Book {
     }
 
     /// `caller` about to act on the machine `machine` with a command that
-    /// may take `busy` seconds, one that stops or destroys it where
+    /// may take `busy` ms, one that stops or destroys it where
     /// `ending`: its turn renewed, or taken where nobody holds it and nobody
     /// waits before it; refused otherwise, saying why and what to do.
     /// Called after `tidy`.
@@ -412,15 +415,19 @@ impl Book {
                 .find(|w| w.caller == caller)
                 .and_then(|w| w.name.clone());
             self.line.retain(|w| w.caller != caller);
-            self.turn = Some(Turn {
+            let mut turn = Turn {
                 name,
                 purpose: None,
                 caller: caller.to_string(),
                 since: now,
                 used: now,
                 minutes: MINUTES,
-                busy: now + busy,
-            });
+                busy: 0,
+            };
+            if now + busy > turn.ends() {
+                turn.busy = now + busy;
+            }
+            self.turn = Some(turn);
             return Ok(Acted::Took);
         };
         if t.caller != caller {
@@ -438,15 +445,44 @@ impl Book {
             return Ok(Acted::Same);
         }
         t.used = now;
-        t.busy = t.busy.max(now + busy);
+        if now + busy > t.ends() {
+            t.busy = now + busy;
+        }
         Ok(Acted::Renewed)
+    }
+
+    /// `caller`'s command done, one whose time until `end` held its turn
+    /// past its minutes: from now on, its minutes hold it, unless another
+    /// command of the caller's holds it longer still. Whether the book
+    /// changed.
+    pub fn done(&mut self, caller: &str, end: u64, now: u64) -> bool {
+        match &mut self.turn {
+            Some(t) if t.caller == caller && t.busy == end => {
+                t.busy = 0;
+                t.used = now;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// The time a command that may take `busy` ms holds `caller`'s turn
+    /// until, where it holds it past the turn's minutes: what `done` takes
+    /// once the command ends.
+    pub fn held_until(&self, caller: &str, now: u64, busy: u64) -> Option<u64> {
+        self.turn
+            .as_ref()
+            .filter(|t| t.caller == caller && busy > 0 && t.busy == now + busy)
+            .map(|t| t.busy)
     }
 
     /// `caller` reading the machine: its turn, if it holds one, written as
     /// used where it wasn't a moment ago. Whether the book changed.
     pub fn look(&mut self, caller: &str, now: u64) -> bool {
         match &mut self.turn {
-            Some(t) if t.caller == caller && now < t.ends() && now - t.used >= RENEW => {
+            Some(t)
+                if t.caller == caller && now < t.ends() && now.saturating_sub(t.used) >= RENEW =>
+            {
                 t.used = now;
                 true
             }
@@ -666,14 +702,16 @@ impl Book {
 }
 
 /// The windows still open that opened between `since` and `until`, by the
-/// age the agent inside gives each, at `now`.
+/// age the agent inside gives each, at `now`, the time the agent was asked:
+/// a window's age, counted when the agent answers, makes it look a little
+/// older, so one opened just before a turn is never taken for the turn's.
 pub fn opened(windows: &[Window], since: u64, until: u64, now: u64) -> Vec<&Window> {
     windows
         .iter()
         .filter(|w| {
             w.age.is_some_and(|age| {
                 let at = now.saturating_sub(age);
-                at + SLACK >= since && at <= until + SLACK
+                at >= since && at <= until + LATE
             })
         })
         .collect()
@@ -685,8 +723,10 @@ fn who(name: &Option<String>) -> String {
         .unwrap_or_else(|| "a session that gave no name".into())
 }
 
-/// A span of seconds in words, rounded down: `40 s`, `3 min`, `2 h 5 min`.
-pub fn span(seconds: u64) -> String {
+/// A span of milliseconds in words, rounded down: `40 s`, `3 min`,
+/// `2 h 5 min`.
+pub fn span(ms: u64) -> String {
+    let seconds = ms / 1000;
     match seconds {
         0..60 => format!("{seconds} s"),
         60..3600 => format!("{} min", seconds / 60),

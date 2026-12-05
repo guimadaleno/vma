@@ -30,11 +30,16 @@ fn process(id: u32, parent: u32, program: &str) -> Process {
     }
 }
 
-/// A book where A took the turn as `a` at 1000.
+/// A book where A took the turn as `a` at 1000 s.
 fn held() -> Book {
     let mut book = Book::default();
-    assert_eq!(book.take(M, A, "1@1", &ask("a"), 1000), Ok(Took::Taken));
+    assert_eq!(book.take(M, A, "1@1", &ask("a"), s(1000)), Ok(Took::Taken));
     book
+}
+
+/// Seconds as the book counts them, in milliseconds.
+fn s(seconds: u64) -> u64 {
+    seconds * 1000
 }
 
 fn everyone(_: &str) -> bool {
@@ -93,13 +98,13 @@ fn a_key_is_a_process_and_its_start() {
 fn the_book_reads_back_what_it_writes() {
     let mut book = held();
     book.turn.as_mut().unwrap().purpose = Some("testing #4".into());
-    book.take(M, B, "2@2", &waiting("b"), 1001).unwrap();
-    book.take(M, C, "3@3", &waiting("c"), 1002).unwrap();
+    book.take(M, B, "2@2", &waiting("b"), s(1001)).unwrap();
+    book.take(M, C, "3@3", &waiting("c"), s(1002)).unwrap();
     book.last = Some(Last {
         name: None,
         caller: C.into(),
-        since: 10,
-        ended: 20,
+        since: s(10),
+        ended: s(20),
         how: End::Taken(Some("a".into())),
     });
     let values = book.values();
@@ -121,36 +126,67 @@ fn a_damaged_key_frees_rather_than_holds() {
 #[test]
 fn a_turn_unused_for_its_minutes_lapses() {
     let mut book = held();
-    book.tidy(1000 + 599, &everyone);
+    book.tidy(s(1000 + 599), &everyone);
     assert!(book.turn.is_some());
-    book.tidy(1000 + 600, &everyone);
+    book.tidy(s(1000 + 600), &everyone);
     assert_eq!(book.turn, None);
     let last = book.last.unwrap();
     assert_eq!(
         (last.how, last.ended, last.since),
-        (End::Lapsed, 1600, 1000)
+        (End::Lapsed, s(1600), s(1000))
     );
 }
 
 #[test]
 fn a_command_running_holds_the_turn_past_its_minutes() {
     let mut book = held();
-    assert_eq!(book.act(M, A, 1010, 3600, false), Ok(Acted::Renewed));
-    book.tidy(1010 + 3599, &everyone);
+    assert_eq!(book.act(M, A, s(1010), s(3600), false), Ok(Acted::Renewed));
+    book.tidy(s(1010 + 3599), &everyone);
     assert!(book.turn.is_some());
-    book.tidy(1010 + 3600, &everyone);
+    book.tidy(s(1010 + 3600), &everyone);
     assert_eq!(book.turn, None);
+}
+
+#[test]
+fn a_long_command_holds_the_turn_only_while_it_runs() {
+    let mut book = held();
+    // Within the turn's minutes, nothing holds it longer.
+    assert_eq!(book.act(M, A, s(1010), s(300), false), Ok(Acted::Same));
+    assert_eq!(book.held_until(A, s(1010), s(300)), None);
+    // Past them, the command holds it until its end, and lets go once done.
+    assert_eq!(book.act(M, A, s(1010), s(3600), false), Ok(Acted::Renewed));
+    assert_eq!(book.held_until(A, s(1010), s(3600)), Some(s(4610)));
+    // Another command of the holder's that holds it longer keeps it held.
+    assert_eq!(book.act(M, A, s(1020), s(7200), false), Ok(Acted::Renewed));
+    assert!(!book.done(A, s(4610), s(1030)));
+    assert!(!book.done(B, s(8220), s(1030)));
+    assert!(book.done(A, s(8220), s(1040)));
+    assert_eq!(book.turn.as_ref().unwrap().ends(), s(1640));
+    // A command that takes a free turn holds it the same way.
+    let mut book = Book::default();
+    assert_eq!(book.act(M, A, s(1000), s(3600), false), Ok(Acted::Took));
+    assert_eq!(book.held_until(A, s(1000), s(3600)), Some(s(4600)));
+    let mut book = Book::default();
+    assert_eq!(book.act(M, A, s(1000), s(60), false), Ok(Acted::Took));
+    assert_eq!(book.turn.as_ref().unwrap().busy, 0);
+}
+
+#[test]
+fn a_clock_set_back_renews_nothing_and_breaks_nothing() {
+    let mut book = held();
+    assert!(!book.look(A, s(990)));
+    assert_eq!(book.act(M, A, s(990), 0, false), Ok(Acted::Same));
 }
 
 #[test]
 fn a_turn_ends_with_its_session_and_a_place_with_its_waiter() {
     let mut book = held();
-    book.take(M, B, "2@2", &waiting("b"), 1001).unwrap();
-    book.take(M, C, "3@3", &waiting("c"), 1002).unwrap();
-    book.tidy(1003, &|k: &str| k != A && k != "2@2");
+    book.take(M, B, "2@2", &waiting("b"), s(1001)).unwrap();
+    book.take(M, C, "3@3", &waiting("c"), s(1002)).unwrap();
+    book.tidy(s(1003), &|k: &str| k != A && k != "2@2");
     assert_eq!(book.turn, None);
     assert_eq!(book.last.as_ref().unwrap().how, End::Gone);
-    assert_eq!(book.last.as_ref().unwrap().ended, 1003);
+    assert_eq!(book.last.as_ref().unwrap().ended, s(1003));
     let line: Vec<&str> = book.line.iter().map(|w| w.caller.as_str()).collect();
     assert_eq!(line, [C]);
 }
@@ -158,10 +194,10 @@ fn a_turn_ends_with_its_session_and_a_place_with_its_waiter() {
 #[test]
 fn a_command_takes_a_free_turn_and_is_refused_anothers() {
     let mut book = Book::default();
-    assert_eq!(book.act(M, A, 1000, 0, false), Ok(Acted::Took));
+    assert_eq!(book.act(M, A, s(1000), s(0), false), Ok(Acted::Took));
     let t = book.turn.clone().unwrap();
     assert_eq!((t.name, t.caller.as_str(), t.minutes), (None, A, MINUTES));
-    let refused = book.act(M, B, 1065, 0, false).unwrap_err();
+    let refused = book.act(M, B, s(1065), s(0), false).unwrap_err();
     assert_eq!(
         refused,
         "t1 is taken by a session that gave no name, for 1 min now; it is free once given \
@@ -173,41 +209,41 @@ fn a_command_takes_a_free_turn_and_is_refused_anothers() {
 #[test]
 fn the_holder_renews_its_turn_only_now_and_then() {
     let mut book = held();
-    assert_eq!(book.act(M, A, 1059, 0, false), Ok(Acted::Same));
-    assert!(book.quick(A, 1059, 0, false));
-    assert!(!book.quick(A, 1060, 0, false));
-    assert_eq!(book.act(M, A, 1060, 0, false), Ok(Acted::Renewed));
-    assert_eq!(book.turn.as_ref().unwrap().used, 1060);
+    assert_eq!(book.act(M, A, s(1059), s(0), false), Ok(Acted::Same));
+    assert!(book.quick(A, s(1059), s(0), false));
+    assert!(!book.quick(A, s(1060), s(0), false));
+    assert_eq!(book.act(M, A, s(1060), s(0), false), Ok(Acted::Renewed));
+    assert_eq!(book.turn.as_ref().unwrap().used, s(1060));
     // A command within the turn's minutes changes nothing; one that may
     // run past them renews it at once, to cover its time.
-    assert!(book.quick(A, 1061, 599, false));
-    assert!(!book.quick(A, 1061, 600, false));
-    assert_eq!(book.act(M, A, 1061, 3600, false), Ok(Acted::Renewed));
-    assert!(book.quick(A, 1062, 3599, false));
-    assert!(!book.quick(A, 1062, 3600, false));
+    assert!(book.quick(A, s(1061), s(599), false));
+    assert!(!book.quick(A, s(1061), s(600), false));
+    assert_eq!(book.act(M, A, s(1061), s(3600), false), Ok(Acted::Renewed));
+    assert!(book.quick(A, s(1062), s(3599), false));
+    assert!(!book.quick(A, s(1062), s(3600), false));
     // Nobody else acts quick.
-    assert!(!book.quick(B, 1062, 0, false));
+    assert!(!book.quick(B, s(1062), s(0), false));
     // Nor the holder once its turn lapsed.
-    assert!(!book.quick(A, 1061 + 600, 0, false));
+    assert!(!book.quick(A, s(1061 + 600), s(0), false));
 }
 
 #[test]
 fn reading_renews_the_holders_turn_alone() {
     let mut book = held();
-    assert!(!book.look(A, 1059));
-    assert!(book.look(A, 1060));
-    assert!(!book.look(B, 1200));
-    assert_eq!(book.turn.as_ref().unwrap().used, 1060);
+    assert!(!book.look(A, s(1059)));
+    assert!(book.look(A, s(1060)));
+    assert!(!book.look(B, s(1200)));
+    assert_eq!(book.turn.as_ref().unwrap().used, s(1060));
 }
 
 #[test]
 fn nobody_stops_a_machine_someone_waits_for() {
     let mut book = held();
-    assert_eq!(book.act(M, A, 1001, 0, true), Ok(Acted::Same));
-    book.take(M, B, "2@2", &waiting("b"), 1002).unwrap();
-    assert!(!book.quick(A, 1003, 0, true));
+    assert_eq!(book.act(M, A, s(1001), s(0), true), Ok(Acted::Same));
+    book.take(M, B, "2@2", &waiting("b"), s(1002)).unwrap();
+    assert!(!book.quick(A, s(1003), s(0), true));
     assert_eq!(
-        book.act(M, A, 1003, 0, true),
+        book.act(M, A, s(1003), s(0), true),
         Err(
             "b waits in line for t1: vma give hands it over as it is; stop or destroy it only \
              once nobody waits"
@@ -215,28 +251,28 @@ fn nobody_stops_a_machine_someone_waits_for() {
         )
     );
     // Anything else, still.
-    assert_eq!(book.act(M, A, 1003, 0, false), Ok(Acted::Same));
+    assert_eq!(book.act(M, A, s(1003), s(0), false), Ok(Acted::Same));
 }
 
 #[test]
 fn a_free_turn_goes_to_the_first_in_line() {
     let mut book = held();
-    book.take(M, B, "2@2", &waiting("b"), 1001).unwrap();
-    book.give(M, A, 1002);
+    book.take(M, B, "2@2", &waiting("b"), s(1001)).unwrap();
+    book.give(M, A, s(1002));
     assert_eq!(
-        book.act(M, C, 1003, 0, false),
+        book.act(M, C, s(1003), s(0), false),
         Err(
             "t1 is free, but b waits in line for it: vma take NAME --wait waits in line too".into()
         )
     );
     assert_eq!(
-        book.take(M, C, "3@3", &ask("c"), 1003),
+        book.take(M, C, "3@3", &ask("c"), s(1003)),
         Err(
             "t1 is free, but b waits in line for it: vma take NAME --wait waits in line too".into()
         )
     );
     // The first in line takes it by a command too, under its name.
-    assert_eq!(book.act(M, B, 1003, 0, false), Ok(Acted::Took));
+    assert_eq!(book.act(M, B, s(1003), s(0), false), Ok(Acted::Took));
     assert_eq!(book.turn.as_ref().unwrap().name.as_deref(), Some("b"));
     assert!(book.line.is_empty());
 }
@@ -249,7 +285,7 @@ fn take_renews_the_holders_turn_with_what_it_asks() {
         minutes: 30,
         ..ask("a2")
     };
-    assert_eq!(book.take(M, A, "1@9", &again, 1100), Ok(Took::Renewed));
+    assert_eq!(book.take(M, A, "1@9", &again, s(1100)), Ok(Took::Renewed));
     let t = book.turn.unwrap();
     assert_eq!(
         (
@@ -259,7 +295,7 @@ fn take_renews_the_holders_turn_with_what_it_asks() {
             t.used,
             t.since
         ),
-        (Some("a2"), Some("testing #4"), 30, 1100, 1000)
+        (Some("a2"), Some("testing #4"), 30, s(1100), s(1000))
     );
 }
 
@@ -268,7 +304,7 @@ fn take_says_whose_turn_it_is_or_waits_in_line() {
     let mut book = held();
     book.turn.as_mut().unwrap().purpose = Some("testing #4".into());
     assert_eq!(
-        book.take(M, B, "2@2", &ask("b"), 1120),
+        book.take(M, B, "2@2", &ask("b"), s(1120)),
         Err(
             "t1 is taken by a for testing #4, for 2 min now; it is free once given back, once \
              unused for 8 min more, or once that session ends: vma take NAME --wait waits in \
@@ -278,29 +314,32 @@ fn take_says_whose_turn_it_is_or_waits_in_line() {
     );
     assert!(book.line.is_empty());
     assert_eq!(
-        book.take(M, B, "2@2", &waiting("b"), 1120),
+        book.take(M, B, "2@2", &waiting("b"), s(1120)),
         Ok(Took::Waiting(vec!["a".into()]))
     );
     assert_eq!(
-        book.take(M, C, "3@3", &waiting("c"), 1121),
+        book.take(M, C, "3@3", &waiting("c"), s(1121)),
         Ok(Took::Waiting(vec!["a".into(), "b".into()]))
     );
     // A new wait of the same session keeps its place.
     assert_eq!(
-        book.take(M, B, "2@7", &waiting("b"), 1122),
+        book.take(M, B, "2@7", &waiting("b"), s(1122)),
         Ok(Took::Waiting(vec!["a".into()]))
     );
     assert_eq!(book.line[0].waiting, "2@7");
-    assert_eq!(book.line[0].since, 1120);
+    assert_eq!(book.line[0].since, s(1120));
     // Given back, the first in line takes it, and the next waits for it.
-    book.give(M, A, 1130);
+    book.give(M, A, s(1130));
     assert_eq!(
-        book.take(M, C, "3@3", &waiting("c"), 1131),
+        book.take(M, C, "3@3", &waiting("c"), s(1131)),
         Ok(Took::Waiting(vec!["b".into()]))
     );
-    assert_eq!(book.take(M, B, "2@7", &waiting("b"), 1131), Ok(Took::Taken));
     assert_eq!(
-        book.take(M, C, "3@3", &waiting("c"), 1132),
+        book.take(M, B, "2@7", &waiting("b"), s(1131)),
+        Ok(Took::Taken)
+    );
+    assert_eq!(
+        book.take(M, C, "3@3", &waiting("c"), s(1132)),
         Ok(Took::Waiting(vec!["b".into()]))
     );
 }
@@ -308,12 +347,12 @@ fn take_says_whose_turn_it_is_or_waits_in_line() {
 #[test]
 fn force_takes_the_turn_from_its_holder() {
     let mut book = held();
-    book.take(M, B, "2@2", &waiting("b"), 1001).unwrap();
+    book.take(M, B, "2@2", &waiting("b"), s(1001)).unwrap();
     let force = Ask {
         force: true,
         ..ask("c")
     };
-    assert_eq!(book.take(M, C, "3@3", &force, 1002), Ok(Took::Taken));
+    assert_eq!(book.take(M, C, "3@3", &force, s(1002)), Ok(Took::Taken));
     assert_eq!(book.turn.as_ref().unwrap().caller, C);
     let last = book.last.clone().unwrap();
     assert_eq!(
@@ -324,7 +363,7 @@ fn force_takes_the_turn_from_its_holder() {
     assert_eq!(book.line.len(), 1);
     // Its old holder is told what happened.
     assert_eq!(
-        book.act(M, A, 1062, 0, false),
+        book.act(M, A, s(1062), s(0), false),
         Err(
             "your turn on t1 was taken by c 1 min ago; t1 is taken by c, for 1 min now; it is \
              free once given back, once unused for 9 min more, or once that session ends: vma \
@@ -337,9 +376,9 @@ fn force_takes_the_turn_from_its_holder() {
 #[test]
 fn a_holder_whose_turn_lapsed_and_went_on_is_told() {
     let mut book = held();
-    book.tidy(1600, &everyone);
-    assert_eq!(book.take(M, B, "2@2", &ask("b"), 1700), Ok(Took::Taken));
-    let refused = book.act(M, A, 1760, 0, false).unwrap_err();
+    book.tidy(s(1600), &everyone);
+    assert_eq!(book.take(M, B, "2@2", &ask("b"), s(1700)), Ok(Took::Taken));
+    let refused = book.act(M, A, s(1760), s(0), false).unwrap_err();
     assert!(refused.starts_with("your turn on t1 lapsed 2 min ago, unused; t1 is taken by b"));
 }
 
@@ -347,22 +386,22 @@ fn a_holder_whose_turn_lapsed_and_went_on_is_told() {
 fn give_ends_the_holders_turn_alone() {
     let mut book = held();
     assert_eq!(
-        book.give(M, B, 1001),
+        book.give(M, B, s(1001)),
         Gave::Nothing("t1 is taken by a, not by you: nothing to give".into())
     );
-    let Gave::Given(t) = book.give(M, A, 1100) else {
+    let Gave::Given(t) = book.give(M, A, s(1100)) else {
         panic!("given")
     };
-    assert_eq!(t.since, 1000);
+    assert_eq!(t.since, s(1000));
     assert_eq!(book.turn, None);
     let last = book.last.clone().unwrap();
-    assert_eq!((last.how, last.ended), (End::Given, 1100));
+    assert_eq!((last.how, last.ended), (End::Given, s(1100)));
     assert_eq!(
-        book.give(M, A, 1160),
+        book.give(M, A, s(1160)),
         Gave::Nothing("your turn on t1 was given back 1 min ago: nothing to give".into())
     );
     assert_eq!(
-        book.give(M, B, 1160),
+        book.give(M, B, s(1160)),
         Gave::Nothing("nobody has t1's turn: nothing to give".into())
     );
 }
@@ -370,9 +409,9 @@ fn give_ends_the_holders_turn_alone() {
 #[test]
 fn give_leaves_the_line() {
     let mut book = held();
-    book.take(M, B, "2@2", &waiting("b"), 1001).unwrap();
+    book.take(M, B, "2@2", &waiting("b"), s(1001)).unwrap();
     assert_eq!(
-        book.give(M, B, 1002),
+        book.give(M, B, s(1002)),
         Gave::Nothing("you left the line for t1".into())
     );
     assert!(book.line.is_empty());
@@ -381,26 +420,26 @@ fn give_leaves_the_line() {
 #[test]
 fn status_says_the_turn_the_line_and_the_last_turn() {
     let mut book = Book::default();
-    assert_eq!(book.lines(A, 1000), [("turn", "free".to_string())]);
+    assert_eq!(book.lines(A, s(1000)), [("turn", "free".to_string())]);
     book = held();
     book.turn.as_mut().unwrap().purpose = Some("testing #4".into());
-    book.take(M, B, "2@2", &waiting("b"), 1001).unwrap();
-    book.act(M, C, 1001, 0, false).unwrap_err();
+    book.take(M, B, "2@2", &waiting("b"), s(1001)).unwrap();
+    book.act(M, C, s(1001), s(0), false).unwrap_err();
     book.line.push(Waiter {
         name: None,
         caller: C.into(),
         waiting: "3@3".into(),
-        since: 1002,
+        since: s(1002),
     });
     book.last = Some(Last {
         name: Some("z".into()),
         caller: "9@9".into(),
-        since: 1,
-        ended: 900,
+        since: s(1),
+        ended: s(900),
         how: End::Given,
     });
     assert_eq!(
-        book.lines(A, 1130),
+        book.lines(A, s(1130)),
         [
             (
                 "turn",
@@ -411,7 +450,7 @@ fn status_says_the_turn_the_line_and_the_last_turn() {
         ]
     );
     assert_eq!(
-        book.lines(B, 1130)[1],
+        book.lines(B, s(1130))[1],
         ("waiting", "b (you), a session that gave no name".into())
     );
 }
@@ -421,17 +460,17 @@ fn every_end_reads_in_words() {
     let last = |how| Last {
         name: Some("a".into()),
         caller: A.into(),
-        since: 0,
-        ended: 100,
+        since: s(0),
+        ended: s(100),
         how,
     };
-    assert_eq!(last(End::Lapsed).ending(160), "lapsed 1 min ago, unused");
+    assert_eq!(last(End::Lapsed).ending(s(160)), "lapsed 1 min ago, unused");
     assert_eq!(
-        last(End::Gone).ending(100),
+        last(End::Gone).ending(s(100)),
         "ended with its session 0 s ago"
     );
     assert_eq!(
-        last(End::Taken(None)).ending(100),
+        last(End::Taken(None)).ending(s(100)),
         "taken by a session that gave no name 0 s ago"
     );
 }
@@ -442,15 +481,15 @@ fn a_taker_hears_how_its_turn_ends_and_how_the_last_one_did() {
         last: Some(Last {
             name: Some("b".into()),
             caller: B.into(),
-            since: 1,
-            ended: 940,
+            since: s(1),
+            ended: s(940),
             how: End::Lapsed,
         }),
         ..Book::default()
     };
-    book.take(M, A, "1@1", &ask("a"), 1000).unwrap();
+    book.take(M, A, "1@1", &ask("a"), s(1000)).unwrap();
     assert_eq!(
-        book.taken(M, A, 1000),
+        book.taken(M, A, s(1000)),
         [
             "t1 is yours, a: vma give hands it back; unused for 10 min, it lapses",
             "the last turn: b, lapsed 1 min ago, unused",
@@ -458,11 +497,11 @@ fn a_taker_hears_how_its_turn_ends_and_how_the_last_one_did() {
     );
     // One's own last turn is no news.
     book.last.as_mut().unwrap().caller = A.into();
-    assert_eq!(book.taken(M, A, 1000).len(), 1);
+    assert_eq!(book.taken(M, A, s(1000)).len(), 1);
     let mut book = Book::default();
-    book.act(M, A, 1000, 0, false).unwrap();
+    book.act(M, A, s(1000), s(0), false).unwrap();
     assert_eq!(
-        book.took(M, A, 1000),
+        book.took(M, A, s(1000)),
         [
             "t1's turn is yours now, as nobody held it: vma take NAME gives others your name, vma \
           give hands it back; unused for 10 min, it lapses"
@@ -486,28 +525,28 @@ fn window(title: &str, age: Option<u64>) -> Window {
 
 #[test]
 fn a_turn_left_open_the_windows_that_opened_in_it() {
+    // The turn ran from 700 s to 800 s; it is 1000 s now.
     let windows = [
-        window("before", Some(500)),
-        window("at its start", Some(301)),
-        window("in it", Some(250)),
-        window("at its end", Some(201)),
-        window("after", Some(100)),
+        window("just before", Some(300_001)),
+        window("at its start", Some(300_000)),
+        window("in it", Some(250_000)),
+        window("seen late, at its end", Some(199_500)),
+        window("after", Some(199_499)),
         window("unknown", None),
     ];
-    // The turn ran from 700 to 800; it is 1000 now.
-    let titles: Vec<&str> = opened(&windows, 700, 800, 1000)
+    let titles: Vec<&str> = opened(&windows, s(700), s(800), s(1000))
         .iter()
         .map(|w| w.title.as_str())
         .collect();
-    assert_eq!(titles, ["at its start", "in it", "at its end"]);
+    assert_eq!(titles, ["at its start", "in it", "seen late, at its end"]);
 }
 
 #[test]
 fn spans_read_in_words() {
-    assert_eq!(span(0), "0 s");
-    assert_eq!(span(59), "59 s");
-    assert_eq!(span(60), "1 min");
-    assert_eq!(span(3599), "59 min");
-    assert_eq!(span(3600), "1 h");
-    assert_eq!(span(3600 + 5 * 60 + 9), "1 h 5 min");
+    assert_eq!(span(s(0)), "0 s");
+    assert_eq!(span(s(59)), "59 s");
+    assert_eq!(span(s(60)), "1 min");
+    assert_eq!(span(s(3599)), "59 min");
+    assert_eq!(span(s(3600)), "1 h");
+    assert_eq!(span(s(3600 + 5 * 60 + 9)), "1 h 5 min");
 }
