@@ -118,6 +118,10 @@ pub struct Window {
     pub y: i64,
     pub width: i64,
     pub height: i64,
+    /// Seconds since it opened, as the agent saw it open, or since its
+    /// program started where it was open before the agent; `None` from an
+    /// agent that doesn't tell.
+    pub age: Option<u64>,
 }
 
 impl Window {
@@ -138,7 +142,7 @@ impl Window {
     }
 
     pub fn json(&self) -> Json {
-        Json::object(vec![
+        let mut members = vec![
             ("title", Json::text(&self.title)),
             ("program", Json::text(&self.program)),
             ("front", Json::Bool(self.front)),
@@ -147,7 +151,11 @@ impl Window {
             ("y", Json::number(self.y)),
             ("width", Json::number(self.width)),
             ("height", Json::number(self.height)),
-        ])
+        ];
+        if let Some(age) = self.age {
+            members.push(("age", Json::number(age)));
+        }
+        Json::object(members)
     }
 
     pub fn from_json(json: &Json) -> Option<Window> {
@@ -163,6 +171,7 @@ impl Window {
             y: number("y")?,
             width: number("width")?,
             height: number("height")?,
+            age: number("age").and_then(|n| u64::try_from(n).ok()),
         })
     }
 }
@@ -346,12 +355,18 @@ mod tests {
             y: 20,
             width: 800,
             height: 600,
+            age: Some(12),
         };
         assert_eq!(
             w.line(),
             "> 10,20 800x600         notepad         Untitled - Notepad"
         );
         assert_eq!(Window::from_json(&w.json()), Some(w.clone()));
+        let older = Window {
+            age: None,
+            ..w.clone()
+        };
+        assert_eq!(Window::from_json(&older.json()), Some(older));
         let hidden = Window {
             front: false,
             minimized: true,

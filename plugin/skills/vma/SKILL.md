@@ -15,6 +15,14 @@ No machine is used (started, seen, driven, written to) without it, whatever send
 - Any other answer holds to the conversation's end, for every test.
 - A no: no machine, and nothing on the user's PC that only a machine may run; the reply says what wasn't tried.
 
+## Its turn
+
+Other agents may share the machine; vma keeps whose turn it is (`vma help` lists `take`; without it, agree turns with them by message).
+
+- Before acting: `vma take <your session's name> --for "<what, a few words>"`. Held by another: `--wait`, in the background where your tool lets it run; never act around it.
+- A refusal names the holder: message it if you need it sooner; `--force` only when the user asks.
+- Done: what you opened closed, then `vma give`; it lists what you leave open. `take` lists what the last turn left: leave that alone.
+
 ## Using it
 
 - The machine given, else the only one `vma list` shows; several: ask which.
@@ -25,4 +33,4 @@ No machine is used (started, seen, driven, written to) without it, whatever send
 - Create or destroy a machine only when asked.
 - VirtualBox only through `vma`; never a snapshot: one has frozen a machine.
 - Install in the machine whatever the task needs, no OK asked: it holds nothing to lose. Nothing private goes in.
-- Stop the machine you started or were handed, unless a session waits for it: then hand it over running, what you opened closed. Frozen after a restart: a forced stop, then a start.
+- Stop the machine you started or were handed, unless a session waits for it (vma refuses): then give it running, what you opened closed. Frozen after a restart: a forced stop, then a start.

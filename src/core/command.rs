@@ -7,6 +7,7 @@ use crate::core::agent::Role;
 use crate::core::input::{self, Act, Button};
 use crate::core::install;
 use crate::core::machine::Use;
+use crate::core::turn::{self, Ask};
 
 /// What `vma notices` prints: they travel inside the executable, as
 /// nothing ships beside it.
@@ -64,6 +65,21 @@ The machine --machine NAME names, VMA_NAME by default
                             as a running machine holds it until it stops,
                             once it stops
   disk GB                   a new disk, attached to it
+
+Its turn, so agents share it
+  take NAME [--for WHAT] [--minutes N] [--wait [--timeout S]] [--force]
+                            the machine's turn, for NAME, the name others
+                            message you by: what acts on the machine is
+                            refused to anyone else until you give it back,
+                            it goes unused for N minutes (10 by default), or
+                            your session ends. Held by another, it says by
+                            whom, for what and since when; --wait waits in
+                            line for it, 600 s by default; --force takes it
+                            at once from whoever holds it, only when a
+                            person asks. Says how the last turn ended and
+                            what it left open
+  give                      your turn back, for the first in line; says what
+                            it leaves open
 
 SETTINGS
   --memory MB  --cpus N  --cpu-cap PERCENT  --vram MB
@@ -137,6 +153,12 @@ neither --machine nor VMA_NAME, status, shot and a batch's pause, which only
 read, take the one running, or the only one there is; any other command takes
 only the only one there is, as one of several may be someone else's.
 
+A command that acts on a machine, any but status, shot, windows, wait, read
+and pull, takes its turn where nobody holds it and nobody waits, and is
+refused while another session holds it; stop and destroy are refused also
+while someone waits in line. A session is the terminal or the agent vma runs
+under, whatever name it gives.
+
 A lone -- before a command's first word ends its options, so a word after it
 may start with --, as in vma type -- --text. A picture or a file pulled goes
 to VMA_OUT, or to TEMP\\vma, unless a FILE or LOCAL is given. vma's own
@@ -168,6 +190,14 @@ pub enum Command {
     Eject,
     /// A new disk's size in GB.
     Disk(u32),
+    /// The machine's turn taken, or waited for in line for `timeout`
+    /// seconds where `ask` waits.
+    Take {
+        ask: Ask,
+        timeout: u32,
+    },
+    /// The caller's turn given back.
+    Give,
     /// The file to write, as given; `None` takes a new name in the default
     /// folder.
     Shot(Option<String>),
@@ -245,7 +275,70 @@ pub enum Command {
     Install,
 }
 
+/// What a command needs of its machine's turn.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Needs {
+    /// Nothing: it acts on no one machine, or keeps the turn itself.
+    Nothing,
+    /// It only reads the machine: never refused, and its holder's turn
+    /// renewed.
+    Read,
+    /// It acts on the machine: the turn, taken where free. `busy` is the
+    /// most seconds it may run, which the turn lasts at least; `ending`
+    /// where it stops or removes the machine.
+    Act { busy: u32, ending: bool },
+}
+
 impl Command {
+    /// What it needs of its machine's turn.
+    pub fn needs(&self) -> Needs {
+        let act = |busy| Needs::Act {
+            busy,
+            ending: false,
+        };
+        match self {
+            Command::List
+            | Command::Create(_)
+            | Command::Take { .. }
+            | Command::Give
+            | Command::Batch
+            | Command::Mcp
+            | Command::Notices
+            | Command::Boot(_)
+            | Command::Agent(_)
+            | Command::Install => Needs::Nothing,
+            Command::Status
+            | Command::Shot(_)
+            | Command::Windows
+            | Command::Wait { .. }
+            | Command::Read { .. }
+            | Command::Pull { .. } => Needs::Read,
+            Command::Input { acts, .. } if acts.iter().all(|a| matches!(a, Act::Pause(_))) => {
+                Needs::Read
+            }
+            Command::Destroy(_) => Needs::Act {
+                busy: 0,
+                ending: true,
+            },
+            // A shutdown asked for is waited for 90 s.
+            Command::Stop { .. } => Needs::Act {
+                busy: 120,
+                ending: true,
+            },
+            // Through an install, the machine starts twice.
+            Command::Start { timeout, .. } => act(timeout.saturating_mul(2).saturating_add(60)),
+            Command::Run { timeout, .. } => act(timeout.saturating_add(30)),
+            Command::Push { .. } => act(300),
+            Command::Setup => act(120),
+            Command::Write { .. } | Command::Paste { .. } | Command::ClickName { .. } => act(60),
+            Command::Set(_)
+            | Command::Insert(_)
+            | Command::Eject
+            | Command::Disk(_)
+            | Command::Input { .. } => act(0),
+        }
+    }
+
     /// What it does to the machine it acts on: status, a shot and a batch's
     /// pause, which sends nothing, only read it; anything else changes it.
     pub fn machine_use(&self) -> Use {
@@ -443,6 +536,51 @@ pub fn parse(words: &[String]) -> Result<Option<(Command, Option<String>)>, Stri
         "disk" => {
             let o = on(rest, &[], &[], 1, 1, "disk GB")?;
             Command::Disk(number("GB", &o.pos[0], 1, u32::MAX)?)
+        }
+        "take" => {
+            let shape = "take NAME [--for WHAT] [--minutes N] [--wait [--timeout S]] [--force]";
+            let o = on(
+                rest,
+                &["wait", "force"],
+                &["for", "minutes", "timeout"],
+                1,
+                1,
+                shape,
+            )?;
+            let name = o.pos[0].trim();
+            if name.is_empty() {
+                return Err("NAME is the name other agents message you by".into());
+            }
+            let purpose = o.value("for").map(str::trim).filter(|p| !p.is_empty());
+            if [name, purpose.unwrap_or("")]
+                .iter()
+                .any(|t| t.chars().any(char::is_control))
+            {
+                return Err("NAME and WHAT are one line of text".into());
+            }
+            let (wait, force) = (o.has("wait"), o.has("force"));
+            if wait && force {
+                return Err("--wait and --force are one or the other".into());
+            }
+            if !wait && o.value("timeout").is_some() {
+                return Err("--timeout goes with --wait".into());
+            }
+            Command::Take {
+                ask: Ask {
+                    name: name.to_string(),
+                    purpose: purpose.map(String::from),
+                    minutes: o
+                        .number("minutes", 1, turn::MOST_MINUTES)?
+                        .unwrap_or(turn::MINUTES),
+                    wait,
+                    force,
+                },
+                timeout: o.number("timeout", 1, u32::MAX)?.unwrap_or(turn::WAIT),
+            }
+        }
+        "give" => {
+            on(rest, &[], &[], 0, 0, "give")?;
+            Command::Give
         }
         "shot" => {
             let o = on(rest, &[], &[], 0, 1, "shot [FILE]")?;
@@ -1039,6 +1177,108 @@ mod tests {
             parse(&["status".into(), "--machine".into(), "".into()]),
             Err("--machine wants a machine's name".into())
         );
+    }
+
+    #[test]
+    fn take_asks_for_a_turn_by_a_name() {
+        assert_eq!(
+            parsed("take vma-19"),
+            Command::Take {
+                ask: Ask {
+                    name: "vma-19".into(),
+                    purpose: None,
+                    minutes: 10,
+                    wait: false,
+                    force: false,
+                },
+                timeout: 600,
+            }
+        );
+        let quoted = |line: &str| parse(&super::words(line).unwrap()).unwrap().unwrap().0;
+        assert_eq!(
+            quoted("take ' a b ' --for 'testing #4' --minutes 30 --wait --timeout 60"),
+            Command::Take {
+                ask: Ask {
+                    name: "a b".into(),
+                    purpose: Some("testing #4".into()),
+                    minutes: 30,
+                    wait: true,
+                    force: false,
+                },
+                timeout: 60,
+            }
+        );
+        let Command::Take { ask, .. } = quoted("take a --force --for ' '") else {
+            panic!("not take");
+        };
+        assert!(ask.force && ask.purpose.is_none());
+        assert_eq!(machine("take a --machine t1"), Some("t1".into()));
+        assert_eq!(
+            failure("take"),
+            "usage: vma take NAME [--for WHAT] [--minutes N] [--wait [--timeout S]] [--force]"
+        );
+        assert_eq!(
+            parse(&["take".into(), " ".into()]),
+            Err("NAME is the name other agents message you by".into())
+        );
+        assert_eq!(
+            failure("take a --wait --force"),
+            "--wait and --force are one or the other"
+        );
+        assert_eq!(failure("take a --timeout 5"), "--timeout goes with --wait");
+        assert_eq!(
+            failure("take a --minutes 0"),
+            "--minutes is a whole number, 1 to 1440, not 0"
+        );
+        assert_eq!(
+            parse(&["take".into(), "a\nb".into()]),
+            Err("NAME and WHAT are one line of text".into())
+        );
+        assert_eq!(parsed("give --machine t1"), Command::Give);
+        assert_eq!(failure("give a"), "usage: vma give");
+    }
+
+    #[test]
+    fn what_acts_needs_the_turn_and_what_reads_never_waits() {
+        for read in [
+            "status",
+            "shot",
+            "windows",
+            "wait Notepad",
+            "read a.txt",
+            "pull a.txt",
+        ] {
+            assert_eq!(parsed(read).needs(), Needs::Read, "{read}");
+        }
+        for free in ["list", "create a", "take a", "give", "batch", "mcp"] {
+            assert_eq!(parsed(free).needs(), Needs::Nothing, "{free}");
+        }
+        let act = |busy| Needs::Act {
+            busy,
+            ending: false,
+        };
+        assert_eq!(parsed("click 1 2").needs(), act(0));
+        assert_eq!(parsed("keys enter").needs(), act(0));
+        assert_eq!(parsed("set --memory 512").needs(), act(0));
+        assert_eq!(parsed("run x --timeout 100").needs(), act(130));
+        assert_eq!(parsed("start").needs(), act(540));
+        assert_eq!(parsed("write a.txt x").needs(), act(60));
+        assert_eq!(
+            parsed("stop").needs(),
+            Needs::Act {
+                busy: 120,
+                ending: true
+            }
+        );
+        assert_eq!(
+            parsed("destroy a").needs(),
+            Needs::Act {
+                busy: 0,
+                ending: true
+            }
+        );
+        let (pause, _) = step("pause 100").unwrap().unwrap();
+        assert_eq!(pause.needs(), Needs::Read);
     }
 
     #[test]

@@ -14,6 +14,7 @@
 use super::dispatch::{self, Arg, Object};
 use crate::core::agent::{self, Control, Found, Role, Window};
 use crate::core::json::Json;
+use std::collections::HashMap;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -23,7 +24,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::sleep;
 use std::time::{Duration, Instant, SystemTime};
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, LPARAM, RECT, WPARAM,
+    CloseHandle, ERROR_ALREADY_EXISTS, FILETIME, GetLastError, HANDLE, HWND, LPARAM, RECT, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{
     DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
@@ -36,8 +37,9 @@ use windows::Win32::System::DataExchange::{
 use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
 use windows::Win32::System::Ole::CF_UNICODETEXT;
 use windows::Win32::System::Threading::{
-    CREATE_NO_WINDOW, CreateMutexW, GetCurrentProcess, OpenProcess, OpenProcessToken,
-    PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+    CREATE_NO_WINDOW, CreateMutexW, GetCurrentProcess, GetProcessTimes, OpenProcess,
+    OpenProcessToken, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    QueryFullProcessImageNameW,
 };
 use windows::Win32::System::Variant::{VARIANT, VT_BOOL, VT_BSTR};
 use windows::Win32::UI::Accessibility::{
@@ -69,6 +71,13 @@ const DRAIN: Duration = Duration::from_secs(120);
 const RESTART: Duration = Duration::from_millis(200);
 /// `MN_GETHMENU`: the menu a menu window shows.
 const MN_GETHMENU: u32 = 0x01E1;
+/// How often the person's agent looks for windows opened or closed.
+const WATCH: Duration = Duration::from_secs(1);
+
+/// When each window the person sees opened, by its handle: as the agent saw
+/// it open, or, for one open before the agent, when its program started.
+/// Kept so the host can tell what a turn on the machine left open.
+static OPENED: Mutex<Option<HashMap<isize, SystemTime>>> = Mutex::new(None);
 
 /// The folder in the person's own that holds vma inside.
 fn home() -> PathBuf {
@@ -232,6 +241,9 @@ pub fn serve(role: Role) -> Result<(), String> {
     // this way a vma.exe shared between boot's copy and this start runs
     // only at the change after.
     let version = mark(&shared);
+    if role == Role::User {
+        std::thread::spawn(watch);
+    }
     let running = Arc::new(AtomicUsize::new(0));
     let mut checked = Instant::now();
     let mut last = Instant::now();
@@ -577,9 +589,57 @@ fn clipboard(text: &str) -> Result<(), String> {
     unreachable!("the loop returns")
 }
 
+/// Notes when each window the person sees opens, every `WATCH`, for as
+/// long as the agent runs.
+fn watch() {
+    loop {
+        let now = SystemTime::now();
+        let seen = seen();
+        {
+            let mut opened = OPENED.lock().expect("windows opened");
+            let first = opened.is_none();
+            let map = opened.get_or_insert_default();
+            map.retain(|handle, _| seen.iter().any(|(w, _, _)| w.0 as isize == *handle));
+            for (window, process, _) in &seen {
+                map.entry(window.0 as isize).or_insert_with(|| {
+                    if first {
+                        // Open before the agent: since its program started,
+                        // or long ago where that can't be read.
+                        started(*process).unwrap_or(SystemTime::UNIX_EPOCH)
+                    } else {
+                        now
+                    }
+                });
+            }
+        }
+        sleep(WATCH);
+    }
+}
+
+/// When a process started.
+fn started(process: u32) -> Option<SystemTime> {
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, process).ok()?;
+        let (mut created, mut exited, mut kernel, mut user) = Default::default();
+        let got = GetProcessTimes(handle, &mut created, &mut exited, &mut kernel, &mut user);
+        let _ = CloseHandle(handle);
+        got.ok()?;
+        system_time(created)
+    }
+}
+
+/// A `FILETIME`, 100 ns steps since 1601, as a `SystemTime`.
+fn system_time(t: FILETIME) -> Option<SystemTime> {
+    const UNIX_FROM_1601: u64 = 116_444_736_000_000_000;
+    let steps = (u64::from(t.dwHighDateTime) << 32 | u64::from(t.dwLowDateTime))
+        .checked_sub(UNIX_FROM_1601)?;
+    SystemTime::UNIX_EPOCH.checked_add(Duration::from_nanos(steps.saturating_mul(100)))
+}
+
 /// The windows a person sees, front to back: visible, titled, and not
 /// cloaked (a cloaked window is one of Windows' own, kept out of sight).
-fn windows() -> Vec<Window> {
+/// Each with its process and title.
+fn seen() -> Vec<(HWND, u32, String)> {
     let mut handles: Vec<HWND> = Vec::new();
     unsafe extern "system" fn each(window: HWND, list: LPARAM) -> BOOL {
         unsafe { (*(list.0 as *mut Vec<HWND>)).push(window) };
@@ -588,7 +648,6 @@ fn windows() -> Vec<Window> {
     unsafe {
         let _ = EnumWindows(Some(each), LPARAM(&mut handles as *mut _ as isize));
     }
-    let front = unsafe { GetForegroundWindow() };
     let mut list = Vec::new();
     for window in handles {
         unsafe {
@@ -607,6 +666,34 @@ fn windows() -> Vec<Window> {
             {
                 continue;
             }
+            let mut process = 0u32;
+            GetWindowThreadProcessId(window, Some(&mut process));
+            list.push((
+                window,
+                process,
+                String::from_utf16_lossy(&title[..len as usize]),
+            ));
+        }
+    }
+    list
+}
+
+/// The windows a person sees, front to back, each with its place, its
+/// program, and how long it has been open.
+fn windows() -> Vec<Window> {
+    let front = unsafe { GetForegroundWindow() };
+    let now = SystemTime::now();
+    let opened = OPENED.lock().expect("windows opened").clone();
+    let mut list = Vec::new();
+    for (window, process, title) in seen() {
+        // A window the watch hasn't seen yet opened a moment ago; with no
+        // watch, as in an agent elevated, its age is unknown.
+        let age = opened.as_ref().map(|map| {
+            map.get(&(window.0 as isize))
+                .and_then(|at| now.duration_since(*at).ok())
+                .map_or(0, |d| d.as_secs())
+        });
+        unsafe {
             let mut r = RECT::default();
             let _ = DwmGetWindowAttribute(
                 window,
@@ -614,10 +701,8 @@ fn windows() -> Vec<Window> {
                 &mut r as *mut _ as *mut _,
                 size_of::<RECT>() as u32,
             );
-            let mut process = 0u32;
-            GetWindowThreadProcessId(window, Some(&mut process));
             list.push(Window {
-                title: String::from_utf16_lossy(&title[..len as usize]),
+                title,
                 program: program(process),
                 front: window == front,
                 minimized: IsIconic(window).as_bool(),
@@ -625,6 +710,7 @@ fn windows() -> Vec<Window> {
                 y: r.top.into(),
                 width: (r.right - r.left).into(),
                 height: (r.bottom - r.top).into(),
+                age,
             });
         }
     }

@@ -10,6 +10,10 @@ Windows host with VirtualBox. When it is missing, the agent points you to
 vma's page, guimadaleno.com/vma, and installs it only with your OK. The skill
 sends nothing anywhere and reads no credential.
 
+Agents that share a machine take turns on it: each takes the machine's turn
+in vma before acting, waits in line while another holds it, and gives it back
+once done.
+
 The agent uses a machine only on your yes, asked once a conversation. From
 then on it installs inside whatever the task needs without asking: give it a
 machine you can throw away, with nothing private in it.

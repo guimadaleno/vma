@@ -34,7 +34,9 @@ mouse and keyboard. A tool acts on the machine its `machine` names, or else the 
 names where the server has it. Without either, status and shot, which only read, take the one \
 running, or the only one there is; any other tool takes only the only one there is. x and y are pixels of the screen as a shot shows it, from 0. With \
 `look`, a picture of the screen half a second after comes in the result. Keys go as fast as \
-the machine reads them.";
+the machine reads them. A tool that acts on a machine takes its turn where nobody holds it, and \
+is refused while another session holds it: take, with the name others message you by, says who \
+holds it and waits in line for it, and give hands it back once you are done.";
 
 /// What a command gives back: its lines, and the pictures it took.
 #[derive(Debug, Default, PartialEq)]
@@ -433,7 +435,7 @@ const SETTINGS: [Param; 6] = [
 /// command line's way to one console for many steps, which a client has
 /// for its whole run, and `mcp` is this. A text the command line reads
 /// from standard input is an argument here, as standard input is MCP's.
-const TOOLS: [Tool; 28] = [
+const TOOLS: [Tool; 30] = [
     Tool {
         name: "list",
         about: "Every machine: its state and name.",
@@ -540,6 +542,55 @@ const TOOLS: [Tool; 28] = [
         name: "disk",
         about: "A new disk, attached to the machine.",
         params: &[p("gb", Kind::Whole, true, "its size in GB")],
+        machine: Some(Use::Change),
+    },
+    Tool {
+        name: "take",
+        about: "The machine's turn, for name: what acts on the machine is refused to anyone else until you give it back, it goes unused for minutes (10 by default), or your session ends. Held by another, it says by whom, for what and since when; with wait, it waits in line for it, 600 s by default; force takes it at once from whoever holds it, only when a person asks. Says how the last turn ended and what it left open.",
+        params: &[
+            p(
+                "name",
+                Kind::Word,
+                true,
+                "the name other agents message you by: in Claude Code, your session's",
+            ),
+            p(
+                "for",
+                Kind::Value,
+                false,
+                "what you take it for, in a few words",
+            ),
+            p(
+                "minutes",
+                Kind::Number,
+                false,
+                "how long it lasts unused, 10 by default",
+            ),
+            p(
+                "wait",
+                Kind::Switch,
+                false,
+                "wait in line while another holds it",
+            ),
+            p(
+                "timeout",
+                Kind::Number,
+                false,
+                "seconds to wait in line, 600 by default",
+            ),
+            p(
+                "force",
+                Kind::Switch,
+                false,
+                "take it from whoever holds it, only when a person asks",
+            ),
+        ],
+        machine: Some(Use::Change),
+    },
+    Tool {
+        name: "give",
+        about: "Your turn on the machine back, for the first in line; says what it leaves open.",
+        params: &[],
         machine: Some(Use::Change),
     },
     Tool {
@@ -1114,7 +1165,27 @@ mod tests {
         );
         let keys = run(r#"{"combos":["win+r","enter"]}"#, "keys");
         assert_eq!(keys.words, ["keys", "--", "win+r", "enter"]);
-        for (tool, _) in [("list", ()), ("status", ()), ("eject", ())] {
+        let take = run(
+            r#"{"name":"vma-19","for":"testing #4","minutes":30,"wait":true,"timeout":60}"#,
+            "take",
+        );
+        assert_eq!(
+            take.words,
+            [
+                "take",
+                "--for",
+                "testing #4",
+                "--minutes",
+                "30",
+                "--wait",
+                "--timeout",
+                "60",
+                "--",
+                "vma-19"
+            ]
+        );
+        assert!(command::parse(&take.words).is_ok());
+        for (tool, _) in [("list", ()), ("status", ()), ("eject", ()), ("give", ())] {
             assert!(command::parse(&run("{}", tool).words).is_ok());
         }
     }

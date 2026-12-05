@@ -52,6 +52,7 @@ working against a real machine, with the built `vma.exe`, before its push.
   its firmware's screen, enough for the screen.
 - An ISO a test inserts or removes is a copy (VirtualBox's own
   `VBoxGuestAdditions.iso` will do), never one of the owner's.
-- Another session may be using the machines: agree turns with it first.
+- Another session may be using the machines: `vma take` with this session's
+  name before acting, `vma give` once done.
 - VirtualBox's NEM mode shows as `Snail execution mode` in a machine's
   `VBox.log`.

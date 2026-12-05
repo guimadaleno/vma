@@ -56,6 +56,9 @@ vma start [--headless] [--timeout S]
 vma stop [--force]
 vma insert FILE | eject       an ISO in its optical drive, or out
 vma disk GB                   a new disk
+vma take NAME [--for WHAT] [--minutes N] [--wait] [--force]
+                              the machine's turn, for the session NAME names
+vma give                      the turn back, for the first in line
 vma shot [FILE]               a PNG of the screen; prints its path
 vma click X Y [--right|--middle] [--double] [--hold KEYS]
 vma move | press | release X Y
@@ -84,6 +87,24 @@ With `--install`, a new machine installs the Windows on `FILE` at its first
 start, its Guest Additions too, and signs in by itself; give `start` a
 `--timeout` long enough for it. vma types only on a PS/2 keyboard,
 VirtualBox's default.
+
+## Turns
+
+Several agents can share a machine without acting on it at once. A command
+that acts on a machine (anything but `status`, `shot`, `windows`, `wait`,
+`read` and `pull`) takes its turn where nobody holds it, and is refused while
+another session holds it, with who holds it, for what, since when and when it
+frees. `vma take NAME` takes the turn under the name others message you by,
+and with `--wait` waits in line for it; `vma give` hands it back. A turn also
+ends when it goes unused for its minutes (10 by default), or when the session
+holding it ends. `stop` and `destroy` are refused while someone waits in line.
+`take --force` takes a turn from whoever holds it, for when a person asks.
+
+A session is the terminal or the agent vma runs under: every command an agent
+runs in the same terminal is its, whatever name it gives. vma keeps the turn
+in the machine's extra data in VirtualBox, where every vma on the host reads
+it. `take` and `give` say what the turn before left open, by the windows
+inside that opened during it, as vma's agent saw them open.
 
 ## Inside
 

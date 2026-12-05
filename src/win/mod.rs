@@ -7,15 +7,17 @@
 mod agent;
 mod dispatch;
 mod link;
+mod turn;
 mod vbox;
 
 use crate::core::agent::{Role, Window, plain_name, text_of};
-use crate::core::command::{self, Command, Sharing};
+use crate::core::command::{self, Command, Needs, Sharing};
 use crate::core::input::{self, Act};
 use crate::core::json::Json;
 use crate::core::machine::{self, Use};
 use crate::core::mcp::{self, Output, Reply};
 use crate::core::paths::Caller;
+use crate::core::turn::{Acted, Ask, Book, Gave, Took};
 use link::Link;
 use std::fs;
 use std::io::{BufRead, ErrorKind, Read, Write};
@@ -24,6 +26,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
+use turn::Me;
 use vbox::{Console, Machine, VirtualBox};
 use windows::Win32::System::SystemInformation::GetLocalTime;
 
@@ -73,6 +76,15 @@ impl Sink {
         }
     }
 
+    /// A note of vma's own beside what a command gives: on standard error,
+    /// so a command's output stays its own, or in the result.
+    fn note(&mut self, line: &str) {
+        match self {
+            Sink::Print => eprintln!("vma: {line}"),
+            Sink::Keep(_) => self.say(line),
+        }
+    }
+
     /// A script's errors: on standard error, or after its output, named.
     fn errors(&mut self, text: &str) {
         if text.is_empty() {
@@ -104,6 +116,8 @@ struct Session {
     code: i32,
     vbox: Option<VirtualBox>,
     console: Option<Console>,
+    /// Who calls, found once a run.
+    me: Option<Me>,
 }
 
 impl Session {
@@ -120,7 +134,15 @@ impl Session {
             code: 0,
             vbox: None,
             console: None,
+            me: None,
         })
+    }
+
+    fn me(&mut self) -> Result<Me, String> {
+        if self.me.is_none() {
+            self.me = Some(Me::find()?);
+        }
+        Ok(self.me.clone().expect("found above"))
     }
 
     fn vbox(&mut self) -> Result<&VirtualBox, String> {
@@ -161,6 +183,14 @@ impl Session {
     /// would mean, saying what it gives to `out`.
     fn run(&mut self, command: Command, named: Option<&str>, out: &mut Sink) -> Result<(), String> {
         let how = command.machine_use();
+        let needs = command.needs();
+        if needs != Needs::Nothing {
+            let machine = match &command {
+                Command::Destroy(name) => self.vbox()?.find(name)?,
+                _ => self.machine(named, how)?,
+            };
+            self.keep_turn(&machine, needs, out)?;
+        }
         // A command that changes a machine takes locks of its own.
         if !matches!(
             command,
@@ -245,6 +275,14 @@ impl Session {
             Command::Disk(gb) => {
                 let machine = self.machine(named, how)?;
                 machine.add_disk(self.vbox()?, gb)
+            }
+            Command::Take { ask, timeout } => {
+                let machine = self.machine(named, how)?;
+                self.take(&machine, &ask, timeout, out)
+            }
+            Command::Give => {
+                let machine = self.machine(named, how)?;
+                self.give(&machine, out)
             }
             Command::Shot(file) => {
                 let target = file.map(|f| self.caller.windows(&f)).transpose()?;
@@ -563,7 +601,12 @@ impl Session {
 
     /// The windows open inside, as the person's agent sees them.
     fn windows(&mut self, named: Option<&str>) -> Result<Vec<Window>, String> {
-        let reply = self.link(named)?.ask(Role::User, "windows", vec![], 30)?;
+        let machine = self.machine(named, Use::Change)?;
+        self.windows_on(&machine)
+    }
+
+    fn windows_on(&mut self, machine: &Machine) -> Result<Vec<Window>, String> {
+        let reply = Link::open(self.console(machine)?)?.ask(Role::User, "windows", vec![], 30)?;
         let Some(Json::Array(list)) = reply.get("windows") else {
             return Err("the agent gave no windows".into());
         };
@@ -631,12 +674,208 @@ impl Session {
         }
     }
 
+    /// Keeps `machine`'s turn for a command that needs `needs`: one that
+    /// acts is refused while another session holds it, takes it where
+    /// nobody does, and renews it where it is the caller's; one that reads
+    /// renews the caller's. A turn taken so is said, and what the last one
+    /// left open.
+    fn keep_turn(&mut self, machine: &Machine, needs: Needs, out: &mut Sink) -> Result<(), String> {
+        let (busy, ending) = match needs {
+            Needs::Nothing => return Ok(()),
+            Needs::Read => (None, false),
+            Needs::Act { busy, ending } => (Some(u64::from(busy)), ending),
+        };
+        let now = turn::now();
+        // Most commands change nothing: no lock, no write.
+        let (book, _) = turn::read(machine)?;
+        if busy.is_none() && book.turn.is_none() {
+            return Ok(());
+        }
+        let me = self.me()?;
+        let quick = match busy {
+            None => !book.clone().look(&me.caller, now),
+            Some(busy) => book.quick(&me.caller, now, busy, ending),
+        };
+        if quick {
+            return Ok(());
+        }
+        let lock = turn::Lock::take()?;
+        let (mut book, before) = turn::read(machine)?;
+        book.tidy(now, &|key| me.alive(key));
+        let acted = match busy {
+            None => {
+                book.look(&me.caller, now);
+                Ok(Acted::Same)
+            }
+            Some(busy) => book.act(&machine.name, &me.caller, now, busy, ending),
+        };
+        turn::write(machine, &book, &before)?;
+        drop(lock);
+        if acted? == Acted::Took {
+            let mut lines = book.took(&machine.name, &me.caller, now);
+            lines.extend(self.left_by_last(machine, &book, &me, now));
+            for line in lines {
+                out.note(&line);
+            }
+        }
+        Ok(())
+    }
+
+    /// `take`: the turn, or a wait in line for it, up to `timeout` seconds.
+    fn take(
+        &mut self,
+        machine: &Machine,
+        ask: &Ask,
+        timeout: u32,
+        out: &mut Sink,
+    ) -> Result<(), String> {
+        let me = self.me()?;
+        let until = Instant::now() + Duration::from_secs(timeout.into());
+        let mut ahead_said: Option<Vec<String>> = None;
+        let taken = loop {
+            if let Err(why) = stopped() {
+                break Err(why);
+            }
+            let now = turn::now();
+            let lock = turn::Lock::take()?;
+            let (mut book, before) = turn::read(machine)?;
+            book.tidy(now, &|key| me.alive(key));
+            let took = book.take(&machine.name, &me.caller, &me.own, ask, now);
+            turn::write(machine, &book, &before)?;
+            drop(lock);
+            match took {
+                Ok(Took::Waiting(ahead)) => {
+                    if ahead_said.as_ref() != Some(&ahead) {
+                        out.say(&format!(
+                            "waiting in line for {}, behind {}",
+                            machine.name,
+                            ahead.join(", ")
+                        ));
+                        ahead_said = Some(ahead);
+                    }
+                    if Instant::now() >= until {
+                        break Err(format!(
+                            "{} wasn't yours in {timeout} s: vma status says who holds it and \
+                             who waits",
+                            machine.name
+                        ));
+                    }
+                    sleep(Duration::from_secs(1));
+                }
+                Ok(took) => break Ok((took, book, now)),
+                Err(why) => break Err(why),
+            }
+        };
+        let (took, book, now) = match taken {
+            Ok(taken) => taken,
+            Err(why) => {
+                if ahead_said.is_some() {
+                    // A wait that ends without the turn leaves the line.
+                    let _lock = turn::Lock::take()?;
+                    let (mut book, before) = turn::read(machine)?;
+                    book.leave(&me.caller);
+                    turn::write(machine, &book, &before)?;
+                }
+                return Err(why);
+            }
+        };
+        for line in book.taken(&machine.name, &me.caller, now) {
+            out.say(&line);
+        }
+        if took == Took::Taken {
+            for line in self.left_by_last(machine, &book, &me, now) {
+                out.say(&line);
+            }
+        }
+        Ok(())
+    }
+
+    /// `give`: the caller's turn back, and what it leaves open.
+    fn give(&mut self, machine: &Machine, out: &mut Sink) -> Result<(), String> {
+        let me = self.me()?;
+        let now = turn::now();
+        let lock = turn::Lock::take()?;
+        let (mut book, before) = turn::read(machine)?;
+        book.tidy(now, &|key| me.alive(key));
+        let gave = book.give(&machine.name, &me.caller, now);
+        turn::write(machine, &book, &before)?;
+        drop(lock);
+        let turn = match gave {
+            Gave::Nothing(why) => {
+                out.say(&why);
+                return Ok(());
+            }
+            Gave::Given(turn) => turn,
+        };
+        let next = match book.line.first() {
+            Some(w) => format!(
+                "; next in line: {}",
+                w.name.as_deref().unwrap_or("a session that gave no name")
+            ),
+            None => "; nobody waits for it".into(),
+        };
+        out.say(&format!("{}'s turn is given back{next}", machine.name));
+        for line in self.opened(machine, turn.since, now, now, "your turn leaves open:") {
+            out.say(&line);
+        }
+        Ok(())
+    }
+
+    /// What the last turn, where it was another's, left open.
+    fn left_by_last(&mut self, machine: &Machine, book: &Book, me: &Me, now: u64) -> Vec<String> {
+        match &book.last {
+            Some(last) if last.caller != me.caller => self.opened(
+                machine,
+                last.since,
+                last.ended,
+                now,
+                "the last turn left open:",
+            ),
+            _ => Vec::new(),
+        }
+    }
+
+    /// The windows still open that opened from `since` to `until`, under
+    /// `title`, a line each; nothing where there are none, or where the
+    /// machine has no agent running to tell.
+    fn opened(
+        &mut self,
+        machine: &Machine,
+        since: u64,
+        until: u64,
+        now: u64,
+        title: &str,
+    ) -> Vec<String> {
+        let has_agent = link::folder(&machine.name).is_ok_and(|f| f.is_dir());
+        if !has_agent || machine.state().ok() != Some(machine::RUNNING) {
+            return Vec::new();
+        }
+        let windows = match self.windows_on(machine) {
+            Ok(windows) => windows,
+            Err(why) => return vec![format!("{title} it can't be seen: {why}")],
+        };
+        let opened = crate::core::turn::opened(&windows, since, until, now);
+        if opened.is_empty() {
+            return Vec::new();
+        }
+        let mut lines = vec![title.to_string()];
+        lines.extend(opened.iter().map(|w| w.line()));
+        lines
+    }
+
     fn status(&mut self, machine: &Machine, out: &mut Sink) -> Result<(), String> {
         let state = machine.state()?;
         let mut lines = vec![
             ("machine", machine.name.clone()),
             ("state", machine::state_word(state).to_string()),
         ];
+        // The turn as it stands: one that lapsed, or whose session ended,
+        // is said so, though only a change writes it.
+        let me = self.me()?;
+        let now = turn::now();
+        let (mut book, _) = turn::read(machine)?;
+        book.tidy(now, &|key| me.alive(key));
+        lines.extend(book.lines(&me.caller, now));
         if machine::is_online(state) {
             let console = self.console(machine)?;
             // A machine still starting has no screen yet: 0x0.

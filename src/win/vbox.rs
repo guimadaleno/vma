@@ -724,6 +724,46 @@ impl Machine {
         })
     }
 
+    /// The values of its extra data `keys`, empty where a key is unset.
+    pub fn extra(&self, keys: &[&str]) -> Result<Vec<String>, String> {
+        keys.iter()
+            .map(|key| {
+                self.object
+                    .call("GetExtraData", &mut [Arg::Str(key)])?
+                    .string()
+            })
+            .collect()
+    }
+
+    /// Sets its extra data, an empty value unsetting its key. VirtualBox
+    /// takes it only through a session's machine: under a shared lock,
+    /// which joins the session of a machine that runs and holds one that is
+    /// off for a moment. A lock refused, as while another takes one, is
+    /// tried again for a few seconds.
+    pub fn set_extra(&self, values: &[(&str, &str)]) -> Result<(), String> {
+        let until = Instant::now() + Duration::from_secs(5);
+        let lock = loop {
+            let session = Object::create("VirtualBox.Session")?;
+            match self.object.call(
+                "LockMachine",
+                &mut [Arg::Object(&session), Arg::U32(SHARED)],
+            ) {
+                Ok(_) => break Lock(session),
+                Err(why) if Instant::now() >= until => return Err(why),
+                Err(_) => sleep(Duration::from_millis(200)),
+            }
+        };
+        let m = lock
+            .0
+            .get("Machine")?
+            .object()?
+            .ok_or("the session has no machine")?;
+        for (key, value) in values {
+            m.call("SetExtraData", &mut [Arg::Str(key), Arg::Str(value)])?;
+        }
+        Ok(())
+    }
+
     /// Whether its optical drive holds the medium of its install, so it is
     /// installing, or about to.
     pub fn installing(&self) -> Result<bool, String> {
