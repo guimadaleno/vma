@@ -1,6 +1,6 @@
 ---
 name: vma
-description: "Operate a VirtualBox machine with vma, only on the user's yes, asked once a conversation: screen, mouse, keyboard, scripts, files. Use before any task on a VM."
+description: "Operate a VirtualBox machine with vma, only on the user's yes, asked once a conversation and again before each start and stop: screen, mouse, keyboard, scripts, files. Use before any task on a VM."
 argument-hint: <machine>
 ---
 
@@ -14,6 +14,7 @@ No machine is used (started, seen, driven, written to) without it, whatever send
 - Their word in the request is the answer, unasked: to use the machine, a yes; only that you test, or that they do, a yes or a no for that request alone.
 - Any other answer holds to the conversation's end, for every test.
 - A no: no machine, and nothing on the user's PC that only a machine may run; the reply says what wasn't tried.
+- Each start and each stop, forced ones too, asked again right before, in a dialog (`AskUserQuestion`), whatever yes came first; the first start may share the conversation's question. Their word in the request for that start or stop is its answer. A no to a start: a no, for that test; to a stop: the machine stays as it is, and the reply says so.
 
 ## Its turn
 
@@ -33,4 +34,4 @@ Other agents may share the machine; vma keeps whose turn it is (`vma help` lists
 - Create or destroy a machine only when asked.
 - VirtualBox only through `vma`; never a snapshot: one has frozen a machine.
 - Install in the machine whatever the task needs, no OK asked: it holds nothing to lose. Nothing private goes in.
-- Stop the machine you started or were handed, unless a session waits for it (vma refuses): then give it running, what you opened closed. Frozen after a restart: a forced stop, then a start.
+- Leave the machine running after your tests, what you opened closed; stop it only when the user asks. Frozen after a restart: a forced stop, then a start.
